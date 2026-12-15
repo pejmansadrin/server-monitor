@@ -8,7 +8,7 @@ fail() {
     exit 1
 }
 
-usage='Usage: bash server-report.sh [--push | --watch | --cgi]'
+usage='Usage: bash server-report.sh [--link | --push | --watch | --cgi]'
 mode=${1:-}
 if [[ $# -eq 0 && -n ${GATEWAY_INTERFACE:-} ]]; then
     mode=--cgi
@@ -16,7 +16,7 @@ fi
 [[ $# -le 1 ]] || fail "$usage"
 case "$mode" in
     --help) printf '%s\n' "$usage"; exit 0 ;;
-    ''|--push|--watch|--cgi) ;;
+    ''|--link|--push|--watch|--cgi) ;;
     *) fail "$usage" ;;
 esac
 
@@ -92,6 +92,36 @@ push_report() {
 
 case "$mode" in
     '') collect_report ;;
+    --link)
+        command -v openssl >/dev/null || fail 'OpenSSL is required for Telegram enrollment.'
+        config=${XDG_CONFIG_HOME:-$HOME/.config}/server-monitor
+        mkdir -p -- "$config"
+        token_file=$config/push.token
+        pair_file=$config/telegram-pair.code
+        if [[ -e $pair_file ]] && (( $(date +%s) - $(stat -c %Y -- "$pair_file") >= 600 )); then
+            rm -- "$pair_file"
+        fi
+        if [[ ! -e $token_file ]]; then
+            (set -o noclobber; openssl rand -hex 32 > "$token_file")
+        fi
+        if [[ ! -e $pair_file ]]; then
+            (set -o noclobber; openssl rand -hex 16 > "$pair_file")
+        fi
+        token=$(cat -- "$token_file")
+        code=$(cat -- "$pair_file")
+        [[ $token =~ ^[a-f0-9]{64}$ && $code =~ ^[a-f0-9]{32}$ ]] || fail 'Invalid enrollment credentials.'
+        label=$(uname -n)
+        label=${label//[^a-zA-Z0-9._-]/_}
+        push_hash=$(printf '%s' "$token" | sha256sum)
+        pair_hash=$(printf '%s' "$code" | sha256sum)
+        body=$(printf '{"label":"%s","push_hash":"%s","pair_hash":"%s"}' "${label:0:64}" "${push_hash%% *}" "${pair_hash%% *}")
+        curl --silent --show-error --fail --max-time 15 \
+            --header 'Content-Type: application/json' --data-binary "$body" \
+            'https://vzjcengssfgbqreginyc.supabase.co/functions/v1/telegram-monitor/enroll' >/dev/null
+        printf 'Telegram: https://t.me/ali_gate_or_bot?start=%s\n' "$code"
+        printf 'Or paste this line into @ali_gate_or_bot: /start %s\n' "$code"
+        printf 'This link expires 10 minutes after it was first created.\n'
+        ;;
     --cgi)
         if report=$(collect_report); then
             printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$report"
@@ -102,8 +132,9 @@ case "$mode" in
     --push|--watch)
         endpoint=${MONITOR_ENDPOINT:-https://vzjcengssfgbqreginyc.supabase.co/functions/v1/server-monitor}
         [[ $endpoint == https://* ]] || fail 'MONITOR_ENDPOINT must use HTTPS.'
-        [[ -n ${MONITOR_PUSH_TOKEN_FILE:-} ]] || fail 'Set MONITOR_PUSH_TOKEN_FILE to the token file.'
-        token=$(cat -- "$MONITOR_PUSH_TOKEN_FILE")
+        token_file=${MONITOR_PUSH_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/server-monitor/push.token}
+        [[ -r $token_file ]] || fail 'Run --link first or set MONITOR_PUSH_TOKEN_FILE.'
+        token=$(cat -- "$token_file")
         [[ $token =~ ^[a-f0-9]{64}$ ]] || fail 'Expected a 64-character lowercase hexadecimal token.'
         if [[ $mode == --push ]]; then
             push_report
