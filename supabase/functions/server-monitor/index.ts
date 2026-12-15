@@ -56,7 +56,7 @@ Deno.serve(async (req: Request) => {
   try {
     const hash = await tokenHash(token);
     const tokenColumn = pull ? "operator_token_hash" : "push_token_hash";
-    const columns = pull ? "id,pull_url,pull_token" : "id";
+    const columns = pull ? "id,pull_url,pull_token" : "id,canonical_id";
     const lookup = await fetch(api + "?" + tokenColumn + "=eq." + hash + "&select=" + columns, {
       headers: dbHeaders,
       signal: AbortSignal.timeout(5000),
@@ -95,7 +95,10 @@ Deno.serve(async (req: Request) => {
 
     const source = pull ? "pull" : "push";
     const recordedAt = new Date().toISOString();
-    const update = await fetch(api + "?id=eq." + server.id + "&" + tokenColumn + "=eq." + hash, {
+    const target = server.canonical_id
+      ? "id=eq." + server.canonical_id
+      : "id=eq." + server.id + "&" + tokenColumn + "=eq." + hash;
+    const update = await fetch(api + "?" + target + "&select=id", {
       method: "PATCH",
       headers: { ...dbHeaders, prefer: "return=representation" },
       body: JSON.stringify({
@@ -111,4 +114,3 @@ Deno.serve(async (req: Request) => {
     return reply(503, { error: "Monitor storage is unavailable" });
   }
 });
-
