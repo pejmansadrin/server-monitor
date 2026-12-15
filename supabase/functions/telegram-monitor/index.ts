@@ -1,3 +1,4 @@
+import type { Card } from "./card.ts";
 import QRCode from "npm:qrcode@1.5.4";
 const token = Deno.env.get("TELEGRAM_BOT_TOKEN");
 const project = Deno.env.get("SUPABASE_URL");
@@ -21,13 +22,17 @@ async function sha256(value: string) {
   ).join("");
 }
 
-async function telegram(method: string, params: Record<string, unknown> = {}) {
+async function telegram(
+  method: string,
+  params: Record<string, unknown> | FormData = {},
+) {
+  const upload = params instanceof FormData;
   const response = await fetch(
     "https://api.telegram.org/bot" + token + "/" + method,
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(params),
+      headers: upload ? undefined : { "content-type": "application/json" },
+      body: upload ? params : JSON.stringify(params),
       signal: AbortSignal.timeout(8000),
     },
   );
@@ -205,7 +210,7 @@ type Member = {
   disk: boolean;
 };
 type Button = { text: string; callback_data: string };
-type Panel = { text: string; rows: Button[][] };
+type Panel = { text: string; rows: Button[][]; card?: Card; caption?: string };
 const button = (text: string, callback_data: string) => ({
   text,
   callback_data,
@@ -277,34 +282,53 @@ async function refresh(m: Member) {
   }
 }
 
-function report(m: Member) {
+function snapshot(m: Member): Card | undefined {
   const s = m.server;
   const push = Date.parse(s.last_push_at ?? "") || 0;
   const pull = Date.parse(s.last_pull_at ?? "") || 0;
   const data = pull > push ? s.last_pull_report : s.last_push_report;
-  if (!data) {
-    return "هنوز گزارشی دریافت نشده. در منوی سرور ارسال گزارش رو فعال کن.";
-  }
-  const stamp = new Date(Math.max(push, pull)).toLocaleString("en-GB", {
+  if (!data) return;
+  const time = Math.max(push, pull);
+  const stamp = new Date(time).toLocaleString("en-GB", {
     timeZone: m.tehran ? "Asia/Tehran" : "UTC",
     hour12: false,
-  });
-  const lines = metrics.filter(([key]) => m[key]).map(([, label, field]) => {
-    const value = Number(data[field]);
+  }).replace(",", "");
+  const values: Card["values"] = [];
+  for (const [key, label, field] of metrics) {
+    const value = data[field];
+    if (m[key] && typeof value === "number" && value >= 0 && value <= 100) {
+      values.push({ name: label === "دیسک" ? "DISK" : label, value });
+    }
+  }
+  return {
+    label: s.label,
+    threshold: m.threshold,
+    source: pull > push ? "HTTPS" : "PUSH",
+    stamp,
+    tehran: m.tehran,
+    stale: Date.now() - time > 180000,
+    values,
+  };
+}
+
+function report(card: Card | undefined, compact: boolean) {
+  if (!card) {
+    return "هنوز گزارشی دریافت نشده. در منوی سرور ارسال گزارش رو فعال کن.";
+  }
+  const lines = card.values.map(({ name, value }) => {
     const filled = Math.round(value / 10);
-    const bar = m.compact
+    const bar = compact
       ? ""
       : "  " + "▰".repeat(filled) + "▱".repeat(10 - filled);
-    return (value >= m.threshold ? "🟠 " : "") + label + " " + value + "%" +
+    const label = name === "DISK" ? "دیسک" : name;
+    return (value >= card.threshold ? "🟠 " : "") + label + " " + value + "%" +
       bar;
   });
-  const stale = Date.now() - Math.max(push, pull) > 180000
-    ? "⚠️ گزارش بیش از ۳ دقیقه قدمت دارد.\n"
-    : "";
+  const stale = card.stale ? "⚠️ گزارش بیش از ۳ دقیقه قدمت دارد.\n" : "";
   return stale +
-    (lines.join(m.compact ? "  |  " : "\n") || "نمایش همه شاخص‌ها خاموشه.") +
-    "\n\n" + (pull > push ? "HTTPS" : "ارسال سرور") + " · " + stamp +
-    (m.tehran ? " تهران" : " UTC");
+    (lines.join(compact ? "  |  " : "\n") || "نمایش همه شاخص‌ها خاموشه.") +
+    "\n\n" + (card.source === "HTTPS" ? "HTTPS" : "ارسال سرور") + " · " +
+    card.stamp + (card.tehran ? " تهران" : " UTC");
 }
 
 function preferences(m: Member): Panel {
@@ -322,7 +346,7 @@ function preferences(m: Member): Panel {
       "\nتنظیمات فقط برای گزارش‌های خودت روی این سروره. شاخص‌های برابر یا بالاتر از حد انتخابی با 🟠 نمایش داده می‌شن.",
     rows: [
       metrics.map(([key, label]) => toggle(key, label)),
-      [toggle("compact", "نمایش فشرده"), toggle("favorite", "ستاره‌دار")],
+      [toggle("compact", "پیش‌فرض متنی"), toggle("favorite", "ستاره‌دار")],
       [button(
         m.tehran ? "🕓 تهران ← تغییر به UTC" : "🕓 UTC ← تغییر به تهران",
         "tehran:" + id + ":" + (m.tehran ? 0 : 1),
@@ -389,8 +413,22 @@ async function panel(chat: number, cmd: string): Promise<Panel> {
   }
   if (edit || action === "prefs") return preferences(member);
   const notice = action === "live" ? await refresh(member) : "";
+  const data = snapshot(member);
+  const graphical = action === "photo" ||
+    (action !== "text" && !member.compact);
+  const card = graphical && data?.values.length ? data : undefined;
+  const switchFormat = data?.values.length
+    ? [[
+      card
+        ? button("📝 نسخهٔ متنی", "text:" + id)
+        : button("📊 نسخهٔ تصویری", "photo:" + id),
+    ]]
+    : [];
   return {
-    text: "🖥 " + member.server.label + "\n\n" + notice + report(member),
+    card,
+    caption: notice + "🖥 " + member.server.label + " · " + id.slice(0, 5),
+    text: "🖥 " + member.server.label + "\n\n" + notice +
+      report(data, member.compact),
     rows: [
       [
         button(
@@ -399,9 +437,67 @@ async function panel(chat: number, cmd: string): Promise<Panel> {
         ),
         button("⚙️ تنظیمات من", "prefs:" + id),
       ],
+      ...switchFormat,
       [button("🗂 سرورهای من", "list"), button("➕ اتصال سرور", "help")],
     ],
   };
+}
+
+async function deliver(
+  chat: number,
+  screen: Panel,
+  notice: string,
+  previous?: { message_id: number; photo?: unknown[] },
+) {
+  const markup = { inline_keyboard: screen.rows };
+  if (screen.card) {
+    try {
+      const { renderCard } = await import("./card.ts");
+      const png = renderCard(screen.card);
+      const form = new FormData();
+      form.set("chat_id", String(chat));
+      form.set("reply_markup", JSON.stringify(markup));
+      form.set(
+        "photo",
+        new Blob([new Uint8Array(png)], { type: "image/png" }),
+        "status.png",
+      );
+      const caption = notice + screen.caption;
+      if (previous) {
+        form.set("message_id", String(previous.message_id));
+        form.set(
+          "media",
+          JSON.stringify({ type: "photo", media: "attach://photo", caption }),
+        );
+        await telegram("editMessageMedia", form);
+      } else {
+        form.set("caption", caption);
+        await telegram("sendPhoto", form);
+      }
+      return;
+    } catch {
+      console.warn("Photo delivery failed, using the text report");
+      markup.inline_keyboard = screen.rows.map((row) =>
+        row.map((b) =>
+          b.callback_data.startsWith("text:")
+            ? button(
+              "📊 دریافت تصویر",
+              b.callback_data.replace("text:", "photo:"),
+            )
+            : b
+        )
+      );
+    }
+  }
+  // Telegram text edits can only target text messages.
+  const edit = previous && !previous.photo;
+  await telegram(edit ? "editMessageText" : "sendMessage", {
+    chat_id: chat,
+    message_id: edit ? previous.message_id : undefined,
+    text: notice + screen.text,
+    reply_markup: markup,
+    link_preview_options: { is_disabled: true },
+  });
 }
 
 async function handleUpdate(update: any) {
@@ -439,13 +535,7 @@ async function handleUpdate(update: any) {
     if (members.length === 1) cmd = "live:" + members[0].server_id;
   }
   const screen = await panel(chat, cmd);
-  await telegram(callback ? "editMessageText" : "sendMessage", {
-    chat_id: chat,
-    message_id: callback?.message.message_id,
-    text: notice + screen.text,
-    reply_markup: { inline_keyboard: screen.rows },
-    link_preview_options: { is_disabled: true },
-  });
+  await deliver(chat, screen, notice, callback?.message);
 }
 Deno.serve(async (request: Request) => {
   if (request.method !== "POST") return json(405, { error: "Use POST" });
