@@ -1,17 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+umask 077
 
 fail() {
     printf '%s\n' "$1" >&2
     exit 1
 }
 
-if [[ ${1:-} == --help ]]; then
-    printf 'Usage: bash server-report.sh\n'
-    exit 0
+usage='Usage: bash server-report.sh [--push | --watch | --cgi]'
+mode=${1:-}
+if [[ $# -eq 0 && -n ${GATEWAY_INTERFACE:-} ]]; then
+    mode=--cgi
 fi
-[[ $# -eq 0 ]] || fail 'Usage: bash server-report.sh'
+[[ $# -le 1 ]] || fail "$usage"
+case "$mode" in
+    --help) printf '%s\n' "$usage"; exit 0 ;;
+    ''|--push|--watch|--cgi) ;;
+    *) fail "$usage" ;;
+esac
+
+if [[ $mode == --cgi ]]; then
+    expected=''
+    if [[ -n ${MONITOR_PULL_TOKEN_FILE:-} ]]; then
+        expected=$(cat -- "$MONITOR_PULL_TOKEN_FILE" 2>/dev/null) || expected=''
+    fi
+    if [[ ${REQUEST_METHOD:-} != GET ]]; then
+        printf 'Status: 405 Method Not Allowed\r\nAllow: GET\r\n\r\n'
+        exit 0
+    fi
+    if [[ ! $expected =~ ^[a-f0-9]{64}$ || ${HTTP_AUTHORIZATION:-} != "Bearer $expected" ]]; then
+        printf 'Status: 401 Unauthorized\r\nCache-Control: no-store\r\n\r\n'
+        exit 0
+    fi
+fi
+
+collect_report() {
 [[ -r /proc/stat && -r /proc/meminfo ]] || fail 'Linux CPU and memory counters are required.'
 
 read_cpu() {
@@ -54,4 +78,44 @@ server_name=${server_name//[^a-zA-Z0-9._-]/_}
 observed_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 printf '{"server_name":"%s","observed_at":"%s","cpu_percent":%s,"memory_percent":%s,"root_disk_percent":%s}\n' \
     "$server_name" "$observed_at" "$cpu" "$memory" "$disk"
+}
+
+push_report() {
+    local report
+    report=$(collect_report) || return 1
+    # Feed the authorization header over stdin so the token is absent from argv.
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+        curl --config - --silent --show-error --fail --max-time 15 \
+            --request POST --header 'Content-Type: application/json' \
+            --data-binary "$report" "$endpoint"
+}
+
+case "$mode" in
+    '') collect_report ;;
+    --cgi)
+        if report=$(collect_report); then
+            printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$report"
+        else
+            printf 'Status: 503 Service Unavailable\r\nCache-Control: no-store\r\n\r\n'
+        fi
+        ;;
+    --push|--watch)
+        endpoint=${MONITOR_ENDPOINT:-https://vzjcengssfgbqreginyc.supabase.co/functions/v1/server-monitor}
+        [[ $endpoint == https://* ]] || fail 'MONITOR_ENDPOINT must use HTTPS.'
+        [[ -n ${MONITOR_PUSH_TOKEN_FILE:-} ]] || fail 'Set MONITOR_PUSH_TOKEN_FILE to the token file.'
+        token=$(cat -- "$MONITOR_PUSH_TOKEN_FILE")
+        [[ $token =~ ^[a-f0-9]{64}$ ]] || fail 'Expected a 64-character lowercase hexadecimal token.'
+        if [[ $mode == --push ]]; then
+            push_report
+        else
+            interval=${MONITOR_INTERVAL:-60}
+            [[ $interval =~ ^[1-9][0-9]{0,4}$ ]] && (( interval >= 15 )) ||
+                fail 'MONITOR_INTERVAL must be between 15 and 99999 seconds.'
+            while true; do
+                push_report || printf 'Report failed. Retrying after %s seconds.\n' "$interval" >&2
+                sleep "$interval"
+            done
+        fi
+        ;;
+esac
 
