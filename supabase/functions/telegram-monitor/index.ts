@@ -47,6 +47,44 @@ Deno.serve(async (request: Request) => {
 
   try {
     const path = new URL(request.url).pathname;
+    if (path.endsWith("/enroll")) {
+      const reader = request.body?.getReader();
+      if (!reader) return json(400, { error: "Missing enrollment" });
+      let payload = "";
+      let size = 0;
+      try {
+        const decoder = new TextDecoder();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > 512) return json(413, { error: "Enrollment is too large" });
+          payload += decoder.decode(value, { stream: true });
+        }
+        payload += decoder.decode();
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      let data;
+      try {
+        data = JSON.parse(payload);
+      } catch {
+        return json(400, { error: "Invalid enrollment" });
+      }
+      if (!data || typeof data.label !== "string" || !/^[a-zA-Z0-9._-]{1,64}$/.test(data.label) ||
+          typeof data.push_hash !== "string" || !/^[a-f0-9]{64}$/.test(data.push_hash) ||
+          typeof data.pair_hash !== "string" || !/^[a-f0-9]{64}$/.test(data.pair_hash)) {
+        return json(400, { error: "Invalid enrollment" });
+      }
+      const stored = await fetch(project + "/rest/v1/rpc/monitor_enroll", {
+        method: "POST",
+        headers: { ...dbHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ p_label: data.label, p_push_hash: data.push_hash, p_pair_hash: data.pair_hash }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!stored.ok) return json(503, { error: "Could not enroll" });
+      return await stored.json() ? json(201, { ok: true }) : json(429, { error: "Enrollment unavailable" });
+    }
     const pair = path.endsWith("/pair");
     if (pair || path.endsWith("/register")) {
       const operator = request.headers.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
